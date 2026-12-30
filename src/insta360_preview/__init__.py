@@ -1,4 +1,4 @@
-"""Live camera preview that plays music for one recognized target person."""
+"""Live camera preview gated by face recognition and monitored by YOLO."""
 
 from __future__ import annotations
 
@@ -13,7 +13,13 @@ from PySide6.QtWidgets import QApplication
 
 from .capture import DEFAULT_DEVICE_NAME, CaptureService, PreviewConfig, list_input_devices
 from .detection import DEFAULT_MODEL_PATH, DetectionConfig, DetectionService
-from .music import DEFAULT_PLAYLIST_NAME, MusicConfig, MusicService
+from .music import (
+    DEFAULT_ABSENCE_GRACE,
+    DEFAULT_PLAYLIST_NAME,
+    DEFAULT_SESSION_GRACE,
+    MusicConfig,
+    MusicService,
+)
 from .recognition import (
     DEFAULT_REFERENCE_PATH,
     DEFAULT_TARGET_NAME,
@@ -46,7 +52,7 @@ def _probability(value: str) -> float:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="insta360-preview",
-        description="显示摄像头实时画面，识别指定人物并仅在该人物出现时播放 Apple Music",
+        description="通过人脸识别解锁 Apple Music，并由 YOLO 判断有人或无人来控制暂停与续播",
     )
     parser.add_argument(
         "--device",
@@ -76,7 +82,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     detection.add_argument("--fp32", action="store_true", help="在 MPS 上使用 FP32（默认使用更快的 FP16）")
     detection.add_argument("--no-detect", action="store_true", help="只显示画面，不加载 YOLO 模型")
-    music = parser.add_argument_group("目标人脸识别 · Apple Music")
+    music = parser.add_argument_group("人脸识别 · 2 分钟授权 · Apple Music")
     music.add_argument(
         "--reference",
         type=Path,
@@ -123,26 +129,38 @@ def _build_parser() -> argparse.ArgumentParser:
     music.add_argument(
         "--absence-grace",
         type=_positive_float,
-        default=1.5,
-        help="目标连续消失在画面中多久后暂停音乐，单位秒（默认：1.5）",
+        default=DEFAULT_ABSENCE_GRACE,
+        help=(
+            "YOLO 连续多久没有检测到任何人才确认画面无人并暂停，单位秒"
+            f"（默认：{DEFAULT_ABSENCE_GRACE:g}）"
+        ),
+    )
+    music.add_argument(
+        "--session-grace",
+        type=_positive_float,
+        default=DEFAULT_SESSION_GRACE,
+        help=(
+            "暂停后保留授权的秒数；期限内 YOLO 检测到任何人都会续播原曲，"
+            f"超时后需重新识别目标并随机换歌（默认：{DEFAULT_SESSION_GRACE:g}）"
+        ),
     )
     music.add_argument(
         "--no-recognition",
         action="store_true",
-        help="关闭人脸识别；仅用于调试图预览或 YOLO 检测",
+        help="关闭人脸识别和音乐控制；仅用于预览或 YOLO 调试",
     )
     music.add_argument(
         "--playlist",
         default=DEFAULT_PLAYLIST_NAME,
         metavar="歌单名",
-        help=f"识别到目标人物时从此歌单随机播放一首（默认：{DEFAULT_PLAYLIST_NAME}）",
+        help=f"人脸授权后从此歌单随机播放一首，超时重验时排除刚暂停的曲目（默认：{DEFAULT_PLAYLIST_NAME}）",
     )
     music.add_argument(
         "--no-music",
         "--no-audio",
         dest="no_music",
         action="store_true",
-        help="识别目标人物但不播放 Apple Music",
+        help="保留识别与 YOLO，但不控制 Apple Music",
     )
     return parser
 
@@ -170,6 +188,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         height=args.height,
         fps=args.fps,
     )
+    controls_music = not args.no_music and not args.no_recognition
+    if controls_music and args.no_detect:
+        parser.error("控制音乐需要 YOLO 判断有人或无人；只预览时请同时传 --no-music 或 --no-recognition")
     if not args.no_detect and not args.model.expanduser().is_file():
         parser.error(f"模型文件不存在：{args.model}")
     if not args.no_recognition:
@@ -209,13 +230,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             provider=args.face_provider,
         )
         recognizer = RecognitionService(service, recognition_config)
-        if not args.no_music:
+        if controls_music:
+            assert detector is not None
             music = MusicService(
                 recognizer,
+                detector,
                 MusicConfig(
                     playlist=args.playlist,
                     confirm_hits=args.confirm_hits,
                     absence_grace=args.absence_grace,
+                    session_grace=args.session_grace,
                 ),
             )
     window = PreviewWindow(service, config, detector=detector, recognizer=recognizer, music=music)

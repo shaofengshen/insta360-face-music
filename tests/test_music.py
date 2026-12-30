@@ -3,9 +3,12 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from dataclasses import dataclass, field
 
+from insta360_preview.detection import Detection, DetectionBatch, DetectionStatus
 from insta360_preview.music import (
     DEFAULT_PLAYLIST_NAME,
+    DEFAULT_SESSION_GRACE,
     MusicBackend,
     MusicConfig,
     MusicPlayback,
@@ -20,6 +23,7 @@ class MutableRecognizer:
         self._lock = threading.Lock()
         self._batch: RecognitionBatch | None = None
         self._sequence = 0
+        self.config = type("Config", (), {"target_name": "shaofeng"})()
 
     def set_present(self, present: bool) -> None:
         with self._lock:
@@ -38,43 +42,106 @@ class MutableRecognizer:
             return self._batch
 
 
-class FakeMusicBackend:
-    def __init__(self, tracks: tuple[str, ...] = ("第一首", "第二首")) -> None:
+class MutableDetector:
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._tracks = tracks
-        self.playlists: list[str] = []
-        self.played: list[str] = []
-        self.paused: list[str] = []
-        self._state = "stopped"
-        self._track_id = ""
-        self.played_event = threading.Event()
-        self.paused_event = threading.Event()
+        self._batch: DetectionBatch | None = None
+        self._status = DetectionStatus(state="running", title="YOLO26x 检测中")
+        self._sequence = 0
 
-    def play_random_track(self, playlist_name: str) -> MusicTrack:
+    def set_person(self, present: bool) -> None:
+        self.set_object("person", 0 if present else None)
+
+    def set_object(self, label: str, class_id: int | None) -> None:
         with self._lock:
+            self._sequence += 1
+            detections = ()
+            if class_id is not None:
+                detections = (
+                    Detection(
+                        class_id=class_id,
+                        label=label,
+                        confidence=0.92,
+                        box=(0.1, 0.1, 0.4, 0.9),
+                    ),
+                )
+            self._batch = DetectionBatch(
+                frame_sequence=self._sequence,
+                detections=detections,
+                inference_ms=1.0,
+                completed_at=time.monotonic(),
+            )
+            self._status = DetectionStatus(state="running", title="YOLO26x 检测中", object_count=len(detections))
+
+    def set_error(self) -> None:
+        with self._lock:
+            self._status = DetectionStatus(state="error", title="YOLO26x 检测不可用", detail="测试故障")
+
+    def latest_batch(self) -> DetectionBatch | None:
+        with self._lock:
+            return self._batch
+
+    def status(self) -> DetectionStatus:
+        with self._lock:
+            return self._status
+
+
+@dataclass
+class FakeMusicBackend:
+    tracks: tuple[str, ...] = ("第一首", "第二首", "第三首")
+    played: list[str] = field(default_factory=list)
+    playlists: list[str] = field(default_factory=list)
+    excluded: list[str] = field(default_factory=list)
+    paused: list[str] = field(default_factory=list)
+    resumed: list[str] = field(default_factory=list)
+    _state: str = "stopped"
+    _track_id: str = ""
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def play_random_track(self, playlist_name: str, excluded_persistent_id: str = "") -> MusicTrack:
+        with self._lock:
+            if excluded_persistent_id and len(self.tracks) == 1:
+                raise RuntimeError("没有其他可播放曲目")
             self.playlists.append(playlist_name)
-            # Cycle deterministically so tests can verify that a new visit asks
-            # the backend to choose again instead of reusing its earlier track.
-            track_name = self._tracks[(len(self.played)) % len(self._tracks)]
+            self.excluded.append(excluded_persistent_id)
+            # Cycle deterministically. Track IDs differ on each play, matching
+            # the exclusion of the track paused in the previous visit.
+            track_name = self.tracks[len(self.played) % len(self.tracks)]
             self.played.append(track_name)
             self._track_id = f"track-{len(self.played)}"
             self._state = "playing"
-            self.played_event.set()
             return MusicTrack(persistent_id=self._track_id, name=track_name)
 
     def playback_state(self) -> MusicPlayback:
         with self._lock:
             return MusicPlayback(player_state=self._state, persistent_id=self._track_id)
 
-    def pause_if_playing(self, persistent_id: str) -> None:
+    def pause_if_playing(self, persistent_id: str) -> bool:
         with self._lock:
             if self._state == "playing" and self._track_id == persistent_id:
                 self._state = "paused"
                 self.paused.append(persistent_id)
-                self.paused_event.set()
+                return True
+            return False
+
+    def resume_if_paused(self, persistent_id: str) -> bool:
+        with self._lock:
+            if self._state == "paused" and self._track_id == persistent_id:
+                self._state = "playing"
+                self.resumed.append(persistent_id)
+                return True
+            return False
+
+    def finish_current(self) -> None:
+        with self._lock:
+            self._state = "stopped"
+
+    def pause_current(self) -> None:
+        with self._lock:
+            self._state = "paused"
 
 
-def wait_until(predicate: object, timeout: float = 1.0) -> bool:
+def wait_until(predicate: object, timeout: float = 1.5) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():  # type: ignore[operator]
@@ -84,73 +151,191 @@ def wait_until(predicate: object, timeout: float = 1.0) -> bool:
 
 
 class MusicServiceTests(unittest.TestCase):
-    def make_service(self, recognizer: MutableRecognizer, backend: FakeMusicBackend) -> MusicService:
+    def make_service(
+        self,
+        recognizer: MutableRecognizer,
+        detector: MutableDetector,
+        backend: FakeMusicBackend,
+        *,
+        absence_grace: float = 0.08,
+        session_grace: float = 0.30,
+    ) -> MusicService:
         return MusicService(
             recognizer,  # type: ignore[arg-type]
-            MusicConfig(confirm_hits=2, absence_grace=0.08, playback_check_interval=0.03),
+            detector,  # type: ignore[arg-type]
+            MusicConfig(
+                confirm_hits=2,
+                absence_grace=absence_grace,
+                session_grace=session_grace,
+                presence_stale_after=2.0,
+                playback_check_interval=0.03,
+            ),
             backend=backend,
         )
 
+    @staticmethod
+    def confirm_target(recognizer: MutableRecognizer) -> None:
+        recognizer.set_present(True)
+        time.sleep(0.035)
+        recognizer.set_present(True)
+
+    def start_playing(
+        self,
+        recognizer: MutableRecognizer,
+        detector: MutableDetector,
+        backend: FakeMusicBackend,
+    ) -> MusicService:
+        detector.set_person(True)
+        service = self.make_service(recognizer, detector, backend)
+        service.start()
+        self.confirm_target(recognizer)
+        self.assertTrue(wait_until(lambda: len(backend.played) == 1), service.status())
+        return service
+
+    def test_default_authorization_window_is_two_minutes(self) -> None:
+        config = MusicConfig()
+        self.assertEqual(DEFAULT_SESSION_GRACE, 120.0)
+        self.assertEqual(config.session_grace, 120.0)
+
     def test_unmatched_faces_never_start_music(self) -> None:
         recognizer = MutableRecognizer()
-        recognizer.set_present(False)
+        detector = MutableDetector()
         backend = FakeMusicBackend()
-        service = self.make_service(recognizer, backend)
+        detector.set_person(True)
+        recognizer.set_present(False)
+        service = self.make_service(recognizer, detector, backend)
         service.start()
         try:
-            time.sleep(0.12)
+            time.sleep(0.14)
             self.assertEqual(backend.played, [])
             self.assertEqual(service.status().state, "idle")
         finally:
             service.stop()
 
-    def test_one_isolated_match_does_not_start_music(self) -> None:
+    def test_one_isolated_face_match_does_not_authorize(self) -> None:
         recognizer = MutableRecognizer()
-        recognizer.set_present(False)
+        detector = MutableDetector()
         backend = FakeMusicBackend()
-        service = self.make_service(recognizer, backend)
+        detector.set_person(True)
+        recognizer.set_present(False)
+        service = self.make_service(recognizer, detector, backend)
         service.start()
         try:
             time.sleep(0.04)
             recognizer.set_present(True)
             time.sleep(0.04)
             recognizer.set_present(False)
-            time.sleep(0.12)
+            time.sleep(0.14)
             self.assertEqual(backend.played, [])
         finally:
             service.stop()
 
-    def test_confirmed_target_plays_random_track_once_and_rearms_on_next_visit(self) -> None:
+    def test_another_person_keeps_music_playing_after_shaofeng_leaves(self) -> None:
         recognizer = MutableRecognizer()
-        recognizer.set_present(False)
+        detector = MutableDetector()
         backend = FakeMusicBackend()
-        service = self.make_service(recognizer, backend)
-        service.start()
+        recognizer.set_present(False)
+        service = self.start_playing(recognizer, detector, backend)
         try:
-            recognizer.set_present(True)
-            time.sleep(0.04)
-            recognizer.set_present(True)
-            self.assertTrue(backend.played_event.wait(0.6))
-            self.assertEqual(len(backend.played), 1)
-
-            # Remaining present beyond the grace period must not pause or replay.
-            for _ in range(8):
-                time.sleep(0.02)
-                recognizer.set_present(True)
-            self.assertFalse(backend.paused_event.is_set())
-            self.assertEqual(len(backend.played), 1)
-            self.assertEqual(service.status().state, "playing")
-
+            # YOLO still sees a person; the face recognizer no longer sees the target.
             recognizer.set_present(False)
-            self.assertTrue(backend.paused_event.wait(0.6))
-            self.assertEqual(backend.paused, ["track-1"])
+            detector.set_object("person", 0)
+            time.sleep(0.20)
+            self.assertEqual(backend.paused, [])
+            self.assertEqual(backend.played, ["第一首"])
+            self.assertEqual(service.status().state, "playing")
+        finally:
+            service.stop()
 
-            recognizer.set_present(True)
-            time.sleep(0.04)
-            recognizer.set_present(True)
-            self.assertTrue(wait_until(lambda: len(backend.played) == 2))
+    def test_empty_scene_pauses_and_any_person_resumes_same_track_without_face(self) -> None:
+        recognizer = MutableRecognizer()
+        detector = MutableDetector()
+        backend = FakeMusicBackend()
+        recognizer.set_present(False)
+        service = self.start_playing(recognizer, detector, backend)
+        try:
+            detector.set_person(False)
+            self.assertTrue(wait_until(lambda: backend.paused == ["track-1"]), service.status())
+            self.assertEqual(service.status().state, "paused")
+
+            # The returning person is deliberately not shaofeng: recognizer stays false.
+            detector.set_person(True)
+            self.assertTrue(wait_until(lambda: backend.resumed == ["track-1"]), service.status())
+            self.assertEqual(backend.played, ["第一首"])
+            self.assertEqual(backend.excluded, [""])
+            self.assertEqual(len(backend.playlists), 1)
+            self.assertEqual(service.status().state, "playing")
+        finally:
+            service.stop()
+
+    def test_non_person_object_does_not_count_as_presence(self) -> None:
+        recognizer = MutableRecognizer()
+        detector = MutableDetector()
+        backend = FakeMusicBackend()
+        recognizer.set_present(False)
+        service = self.start_playing(recognizer, detector, backend)
+        try:
+            detector.set_object("car", 2)
+            self.assertTrue(wait_until(lambda: backend.paused == ["track-1"]), service.status())
+            self.assertEqual(service.status().state, "paused")
+        finally:
+            service.stop()
+
+    def test_expiry_requires_shaofeng_and_selects_different_random_track(self) -> None:
+        recognizer = MutableRecognizer()
+        detector = MutableDetector()
+        backend = FakeMusicBackend()
+        recognizer.set_present(False)
+        service = self.start_playing(recognizer, detector, backend)
+        try:
+            detector.set_person(False)
+            self.assertTrue(wait_until(lambda: backend.paused == ["track-1"]), service.status())
+            self.assertTrue(wait_until(lambda: service.status().state == "idle", timeout=1.2), service.status())
+            self.assertIn("重新识别 shaofeng", service.status().detail)
+
+            # A stranger appearing after expiry does not resume or start new music.
+            detector.set_person(True)
+            recognizer.set_present(False)
+            time.sleep(0.16)
+            self.assertEqual(backend.played, ["第一首"])
+            self.assertEqual(backend.resumed, [])
+            self.assertEqual(service.status().state, "idle")
+
+            self.confirm_target(recognizer)
+            self.assertTrue(wait_until(lambda: len(backend.played) == 2), service.status())
             self.assertEqual(backend.played, ["第一首", "第二首"])
+            self.assertEqual(backend.excluded, ["", "track-1"])
+            self.assertEqual(backend.resumed, [])
             self.assertEqual(backend.playlists, [DEFAULT_PLAYLIST_NAME, DEFAULT_PLAYLIST_NAME])
+            self.assertEqual(service.status().state, "playing")
+        finally:
+            service.stop()
+
+    def test_detector_failure_is_treated_as_no_confirmed_presence(self) -> None:
+        recognizer = MutableRecognizer()
+        detector = MutableDetector()
+        backend = FakeMusicBackend()
+        recognizer.set_present(False)
+        service = self.start_playing(recognizer, detector, backend)
+        try:
+            detector.set_error()
+            self.assertTrue(wait_until(lambda: backend.paused == ["track-1"]), service.status())
+            self.assertEqual(service.status().state, "paused")
+        finally:
+            service.stop()
+
+    def test_manual_pause_is_not_reclaimed_while_still_authorized(self) -> None:
+        recognizer = MutableRecognizer()
+        detector = MutableDetector()
+        backend = FakeMusicBackend()
+        recognizer.set_present(False)
+        service = self.start_playing(recognizer, detector, backend)
+        try:
+            backend.pause_current()
+            self.assertTrue(wait_until(lambda: service.status().state == "finished"), service.status())
+            time.sleep(0.16)
+            self.assertEqual(backend.resumed, [])
+            self.assertEqual(len(backend.played), 1)
         finally:
             service.stop()
 

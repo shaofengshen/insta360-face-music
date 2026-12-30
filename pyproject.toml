@@ -1,7 +1,7 @@
 [project]
 name = "insta360-preview"
 version = "0.1.0"
-description = "Live camera preview that plays Apple Music for one recognized person"
+description = "Face-authorized Apple Music control with YOLO person presence"
 readme = "README.md"
 authors = [
     { name = "Shaonfeng", email = "shaonfeng_shen@qq.com" }

@@ -427,6 +427,16 @@ class PreviewWindow(QMainWindow):
                     title += " · Apple Music 不可用"
                 elif music_status is not None and music_status.state == "playing":
                     title += f" · 正在播放《{music_status.track}》"
+                elif music_status is not None and music_status.state == "paused":
+                    title += " · 音乐已暂停，宽限期内有任何人出现就会续播"
+                elif music_status is not None and music_status.state == "resuming":
+                    title += " · 正在继续播放刚才暂停的歌曲"
+                elif music_status is not None and music_status.state == "stopping":
+                    title += " · YOLO 确认无人，正在暂停音乐"
+                elif music_status is not None and music_status.state == "starting":
+                    title += " · 人脸已授权，正在选择音乐"
+                if detection_status is not None and detection_status.state == "error":
+                    title += " · YOLO 不可用"
                 self._title.setText(title)
                 inference = (
                     f"{recognition_status.inference_ms:.0f} ms"
@@ -472,6 +482,8 @@ class PreviewWindow(QMainWindow):
                 title += " · Apple Music 不可用"
             elif music_status is not None and music_status.state == "playing":
                 title += f" · 正在播放《{music_status.track}》"
+            elif music_status is not None and music_status.state == "paused":
+                title += " · 音乐已暂停，宽限期内有任何人出现就会续播"
             self._title.setText(title)
             if detection_status.measured_fps > 0:
                 inference = f"{detection_status.inference_ms:.0f} ms · {detection_status.measured_fps:.1f} fps"

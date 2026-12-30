@@ -43,6 +43,14 @@ class DetectionBatch:
     inference_ms: float
     completed_at: float
 
+    @property
+    def person_present(self) -> bool:
+        """Whether this batch contains a COCO person detection."""
+        return any(
+            detection.class_id == 0 or detection.label.strip().casefold() == "person"
+            for detection in self.detections
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class DetectionStatus:
