@@ -513,13 +513,18 @@ class MusicService:
                     except Exception:  # noqa: BLE001 - a transient query failure must not interrupt playback.
                         logger.debug("Unable to read Apple Music playback state", exc_info=True)
                     else:
-                        still_ours = (
-                            playback.player_state == "playing"
-                            and playback.persistent_id == owned_track.persistent_id
-                        )
-                        if still_ours:
+                        if playback.player_state == "playing" and playback.persistent_id:
                             playback_mismatches = 0
-                            if current_status.state != "playing":
+                            if playback.persistent_id != owned_track.persistent_id:
+                                # The user skipped or selected another track while
+                                # this visit is still authorized. Follow the new
+                                # current track so leaving the room pauses what
+                                # is actually playing instead of orphaned music.
+                                owned_track = MusicTrack(
+                                    persistent_id=playback.persistent_id,
+                                    name=playback.name.strip() or playback.name,
+                                )
+                            if current_status.state != "playing" or current_status.track != owned_track.name:
                                 current_status = MusicStatus(state="playing", track=owned_track.name)
                                 self._set_status(current_status)
                         else:
@@ -578,20 +583,63 @@ class MusicService:
                             )
                             self._set_status(current_status)
                         else:
-                            finished_name = owned_track.name
-                            owned_track = None
-                            paused_by_service = False
-                            phase = _Phase.FINISHED
-                            if paused_at is None:
-                                paused_at = now
-                            retry_after = 0.0
-                            retry_delay = 0.5
-                            current_status = MusicStatus(
-                                state="finished",
-                                track=finished_name,
-                                detail="曲目已结束或已由用户控制，等待画面无人后结束本轮授权",
-                            )
-                            self._set_status(current_status)
+                            try:
+                                playback = self._backend.playback_state()
+                            except Exception as exc:  # noqa: BLE001 - verify before dropping control.
+                                logger.debug("Unable to verify Apple Music while pausing", exc_info=True)
+                                retry_after = now + retry_delay
+                                retry_delay = min(2.0, retry_delay * 1.5)
+                                current_status = MusicStatus(
+                                    state="error",
+                                    track=owned_track.name,
+                                    detail=f"无法确认 Apple Music 播放状态：{exc}"[:180],
+                                )
+                                self._set_status(current_status)
+                            else:
+                                switched_while_stopping = (
+                                    playback.player_state == "playing"
+                                    and playback.persistent_id
+                                    and playback.persistent_id != owned_track.persistent_id
+                                )
+                                if switched_while_stopping:
+                                    owned_track = MusicTrack(
+                                        persistent_id=playback.persistent_id,
+                                        name=playback.name.strip() or playback.name,
+                                    )
+                                    retry_after = 0.0
+                                    retry_delay = 0.5
+                                    current_status = MusicStatus(
+                                        state="stopping",
+                                        track=owned_track.name,
+                                        detail="播放曲目已切换，继续暂停当前歌曲",
+                                    )
+                                    self._set_status(current_status)
+                                elif playback.player_state == "playing" and playback.persistent_id == owned_track.persistent_id:
+                                    # The pause command returned before Music
+                                    # reflected it. Keep ownership and retry.
+                                    retry_after = now + retry_delay
+                                    retry_delay = min(2.0, retry_delay * 1.5)
+                                    current_status = MusicStatus(
+                                        state="error",
+                                        track=owned_track.name,
+                                        detail="Apple Music 尚未暂停，稍后重试",
+                                    )
+                                    self._set_status(current_status)
+                                else:
+                                    finished_name = owned_track.name
+                                    owned_track = None
+                                    paused_by_service = False
+                                    phase = _Phase.FINISHED
+                                    if paused_at is None:
+                                        paused_at = now
+                                    retry_after = 0.0
+                                    retry_delay = 0.5
+                                    current_status = MusicStatus(
+                                        state="finished",
+                                        track=finished_name,
+                                        detail="曲目已结束或已由用户控制，等待画面无人后结束本轮授权",
+                                    )
+                                    self._set_status(current_status)
 
                 elif phase is _Phase.RESUMING and owned_track is not None:
                     if not person_present:

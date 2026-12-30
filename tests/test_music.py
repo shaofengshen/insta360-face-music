@@ -97,8 +97,10 @@ class FakeMusicBackend:
     resumed: list[str] = field(default_factory=list)
     _state: str = "stopped"
     _track_id: str = ""
+    _track_name: str = ""
     _lock: threading.Lock = field(default_factory=threading.Lock)
     transient_reads: deque[MusicPlayback] = field(default_factory=deque)
+    switch_on_pause: tuple[str, str] | None = None
 
     def play_random_track(self, playlist_name: str, excluded_persistent_id: str = "") -> MusicTrack:
         with self._lock:
@@ -111,6 +113,7 @@ class FakeMusicBackend:
             track_name = self.tracks[len(self.played) % len(self.tracks)]
             self.played.append(track_name)
             self._track_id = f"track-{len(self.played)}"
+            self._track_name = track_name
             self._state = "playing"
             return MusicTrack(persistent_id=self._track_id, name=track_name)
 
@@ -118,10 +121,19 @@ class FakeMusicBackend:
         with self._lock:
             if self.transient_reads:
                 return self.transient_reads.popleft()
-            return MusicPlayback(player_state=self._state, persistent_id=self._track_id)
+            return MusicPlayback(
+                player_state=self._state,
+                persistent_id=self._track_id,
+                name=self._track_name,
+            )
 
     def pause_if_playing(self, persistent_id: str) -> bool:
         with self._lock:
+            if self.switch_on_pause is not None:
+                self._track_name, self._track_id = self.switch_on_pause
+                self._state = "playing"
+                self.switch_on_pause = None
+                return False
             if self._state == "playing" and self._track_id == persistent_id:
                 self._state = "paused"
                 self.paused.append(persistent_id)
@@ -143,6 +155,13 @@ class FakeMusicBackend:
     def pause_current(self) -> None:
         with self._lock:
             self._state = "paused"
+
+    def switch_current(self, name: str, persistent_id: str) -> None:
+        """Simulate skipping to another already-playing Apple Music track."""
+        with self._lock:
+            self._state = "playing"
+            self._track_id = persistent_id
+            self._track_name = name
 
 
 def wait_until(predicate: object, timeout: float = 1.5) -> bool:
@@ -386,6 +405,40 @@ class MusicServiceTests(unittest.TestCase):
             detector.set_person(False)
             self.assertTrue(wait_until(lambda: backend.paused == ["track-1"]), service.status())
             self.assertEqual(service.status().state, "paused")
+        finally:
+            service.stop()
+
+    def test_track_switches_remain_controlled_until_person_leaves(self) -> None:
+        recognizer = MutableRecognizer()
+        detector = MutableDetector()
+        backend = FakeMusicBackend()
+        recognizer.set_present(False)
+        service = self.start_playing(recognizer, detector, backend)
+        try:
+            backend.switch_current("手动切换一", "user-track-1")
+            self.assertTrue(wait_until(lambda: service.status().track == "手动切换一"), service.status())
+            backend.switch_current("手动切换二", "user-track-2")
+            self.assertTrue(wait_until(lambda: service.status().track == "手动切换二"), service.status())
+            self.assertEqual(service.status().state, "playing")
+
+            detector.set_person(False)
+            self.assertTrue(wait_until(lambda: backend.paused == ["user-track-2"]), service.status())
+            self.assertEqual(service.status().state, "paused")
+        finally:
+            service.stop()
+
+    def test_track_switch_during_pause_attempt_pauses_the_new_track(self) -> None:
+        recognizer = MutableRecognizer()
+        detector = MutableDetector()
+        backend = FakeMusicBackend()
+        recognizer.set_present(False)
+        service = self.start_playing(recognizer, detector, backend)
+        try:
+            backend.switch_on_pause = ("切到新歌", "user-track-new")
+            detector.set_person(False)
+            self.assertTrue(wait_until(lambda: backend.paused == ["user-track-new"]), service.status())
+            self.assertEqual(service.status().state, "paused")
+            self.assertEqual(service.status().track, "切到新歌")
         finally:
             service.stop()
 
