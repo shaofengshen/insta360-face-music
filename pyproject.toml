@@ -1,0 +1,22 @@
+[project]
+name = "insta360-preview"
+version = "0.1.0"
+description = "Insta360 X5 live preview with YOLO26x detection on Apple Silicon MPS"
+readme = "README.md"
+authors = [
+    { name = "Shaonfeng", email = "shaonfeng_shen@qq.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "av>=19.1.0",
+    "numpy>=2.5.5",
+    "pyside6-essentials>=6.12.1",
+    "ultralytics>=8.4.263",
+]
+
+[project.scripts]
+insta360-preview = "insta360_preview:main"
+
+[build-system]
+requires = ["uv_build>=0.12.15,<0.13.0"]
+build-backend = "uv_build"
