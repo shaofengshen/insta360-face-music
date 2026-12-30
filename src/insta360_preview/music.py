@@ -132,6 +132,13 @@ class MusicConfig:
     session_grace: float = DEFAULT_SESSION_GRACE
     # A stopped/errored detector is not allowed to keep music playing forever.
     presence_stale_after: float = 5.0
+    # A positive batch followed by another positive batch confirms that a
+    # person is really there. Without this, one spurious false positive every
+    # couple of frames keeps resetting the absence countdown forever.
+    presence_confirm_batches: int = 2
+    # Apple Music can briefly report a transitional state while buffering.
+    # Keep ownership until a mismatch is seen on consecutive polls.
+    playback_mismatch_polls: int = 2
     command_timeout: float = 10.0
     playback_check_interval: float = 0.5
 
@@ -140,6 +147,10 @@ class MusicConfig:
             raise ValueError("确认进入所需的连续命中次数必须大于 0")
         if self.absence_grace <= 0 or self.session_grace <= 0:
             raise ValueError("离开确认时间和授权保留时间必须大于 0")
+        if self.presence_confirm_batches <= 0:
+            raise ValueError("确认有人所需的连续批次数必须大于 0")
+        if self.playback_mismatch_polls <= 0:
+            raise ValueError("确认播放权丢失所需的连续轮询次数必须大于 0")
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,13 +325,14 @@ class MusicService:
             detail = f"等待 {target} 完成人脸识别"
         return MusicStatus(state="idle", detail=detail)
 
-    def _person_present(self, now: float) -> bool:
+    def _presence_evidence(self, now: float) -> tuple[bool, tuple[int, float] | None]:
+        """Return the newest raw presence result and its batch identity."""
         batch = self._detector.latest_batch()
         if batch is None or self._detector.status().state != "running":
-            return False
+            return False, None
         if now - batch.completed_at > self.config.presence_stale_after:
-            return False
-        return batch.person_present
+            return False, None
+        return batch.person_present, (batch.frame_sequence, batch.completed_at)
 
     def _run(self) -> None:
         last_recognition_key: tuple[int, float] | None = None
@@ -331,6 +343,9 @@ class MusicService:
         paused_by_service = False
         absence_started_at: float | None = None
         paused_at: float | None = None
+        last_presence_key: tuple[int, float] | None = None
+        positive_run = 0
+        playback_mismatches = 0
         retry_after = 0.0
         retry_delay = 0.5
         next_poll = 0.0
@@ -340,7 +355,24 @@ class MusicService:
         try:
             while not self._stop_event.is_set():
                 now = time.monotonic()
-                person_present = self._person_present(now)
+                raw_person_present, presence_key = self._presence_evidence(now)
+                if raw_person_present:
+                    if presence_key is None or presence_key != last_presence_key:
+                        positive_run = min(positive_run + 1, self.config.presence_confirm_batches)
+                    last_presence_key = presence_key
+                else:
+                    positive_run = 0
+                    last_presence_key = None
+
+                # While waiting to pause, an isolated positive batch is not
+                # enough to erase evidence of an empty scene. Require another
+                # positive batch before treating the person as still present.
+                # This tolerates occasional YOLO false positives while a real
+                # person (positive on consecutive inference batches) cancels
+                # the pending pause almost immediately.
+                confirming_absence = absence_started_at is not None and phase in (_Phase.PLAYING, _Phase.STOPPING)
+                confirmed_presence = positive_run >= self.config.presence_confirm_batches
+                person_present = raw_person_present and (not confirming_absence or confirmed_presence)
 
                 batch = self._recognizer.latest_batch()
                 if batch is not None:
@@ -366,6 +398,8 @@ class MusicService:
                         paused_by_service = False
                         absence_started_at = None
                         paused_at = None
+                        positive_run = self.config.presence_confirm_batches
+                        playback_mismatches = 0
                         retry_after = 0.0
                         retry_delay = 0.5
                         matched_hits = 0
@@ -463,6 +497,8 @@ class MusicService:
                         paused_by_service = False
                         paused_at = None
                         absence_started_at = None
+                        positive_run = self.config.presence_confirm_batches
+                        playback_mismatches = 0
                         retry_after = 0.0
                         retry_delay = 0.5
                         next_poll = now + self.config.playback_check_interval
@@ -482,26 +518,32 @@ class MusicService:
                             and playback.persistent_id == owned_track.persistent_id
                         )
                         if still_ours:
+                            playback_mismatches = 0
                             if current_status.state != "playing":
                                 current_status = MusicStatus(state="playing", track=owned_track.name)
                                 self._set_status(current_status)
                         else:
-                            finished_name = owned_track.name
-                            finished_naturally = playback.player_state == "stopped"
-                            owned_track = None
-                            paused_by_service = False
-                            paused_at = None
-                            phase = _Phase.FINISHED
-                            current_status = MusicStatus(
-                                state="finished",
-                                track=finished_name,
-                                detail=(
-                                    "音乐已播放完毕，等待画面无人后结束本轮授权"
-                                    if finished_naturally
-                                    else "播放已被暂停或切换，等待画面无人后结束本轮授权"
-                                ),
-                            )
-                            self._set_status(current_status)
+                            playback_mismatches += 1
+                            # Ignore a transitional read (for example while
+                            # Apple Music buffers); retain ownership until the
+                            # mismatch repeats so an empty-scene pause can act.
+                            if playback_mismatches >= self.config.playback_mismatch_polls:
+                                finished_name = owned_track.name
+                                finished_naturally = playback.player_state == "stopped"
+                                owned_track = None
+                                paused_by_service = False
+                                paused_at = None
+                                phase = _Phase.FINISHED
+                                current_status = MusicStatus(
+                                    state="finished",
+                                    track=finished_name,
+                                    detail=(
+                                        "音乐已播放完毕，等待画面无人后结束本轮授权"
+                                        if finished_naturally
+                                        else "播放已被暂停或切换，等待画面无人后结束本轮授权"
+                                    ),
+                                )
+                                self._set_status(current_status)
 
                 elif phase is _Phase.STOPPING and owned_track is not None and not person_present and now >= retry_after:
                     try:
@@ -593,6 +635,8 @@ class MusicService:
                             ):
                                 paused_by_service = False
                                 paused_at = None
+                                positive_run = self.config.presence_confirm_batches
+                                playback_mismatches = 0
                                 retry_after = 0.0
                                 retry_delay = 0.5
                                 next_poll = now + self.config.playback_check_interval

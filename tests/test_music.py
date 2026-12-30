@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from collections import deque
 from dataclasses import dataclass, field
 
 from insta360_preview.detection import Detection, DetectionBatch, DetectionStatus
@@ -97,6 +98,7 @@ class FakeMusicBackend:
     _state: str = "stopped"
     _track_id: str = ""
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    transient_reads: deque[MusicPlayback] = field(default_factory=deque)
 
     def play_random_track(self, playlist_name: str, excluded_persistent_id: str = "") -> MusicTrack:
         with self._lock:
@@ -114,6 +116,8 @@ class FakeMusicBackend:
 
     def playback_state(self) -> MusicPlayback:
         with self._lock:
+            if self.transient_reads:
+                return self.transient_reads.popleft()
             return MusicPlayback(player_state=self._state, persistent_id=self._track_id)
 
     def pause_if_playing(self, persistent_id: str) -> bool:
@@ -319,6 +323,67 @@ class MusicServiceTests(unittest.TestCase):
         service = self.start_playing(recognizer, detector, backend)
         try:
             detector.set_error()
+            self.assertTrue(wait_until(lambda: backend.paused == ["track-1"]), service.status())
+            self.assertEqual(service.status().state, "paused")
+        finally:
+            service.stop()
+
+    def test_isolated_false_positives_do_not_keep_resetting_absence(self) -> None:
+        recognizer = MutableRecognizer()
+        detector = MutableDetector()
+        backend = FakeMusicBackend()
+        recognizer.set_present(False)
+        service = self.start_playing(recognizer, detector, backend)
+        try:
+            # An empty room can produce an occasional isolated YOLO person
+            # box. Alternating those false positives with empty batches used
+            # to reset the grace countdown on every positive batch forever.
+            deadline = time.monotonic() + 0.35
+            while time.monotonic() < deadline and not backend.paused:
+                detector.set_person(True)
+                time.sleep(0.012)
+                detector.set_person(False)
+                time.sleep(0.018)
+
+            self.assertEqual(backend.paused, ["track-1"])
+            self.assertEqual(service.status().state, "paused")
+        finally:
+            service.stop()
+
+    def test_consecutive_person_batches_cancel_the_pending_pause(self) -> None:
+        recognizer = MutableRecognizer()
+        detector = MutableDetector()
+        backend = FakeMusicBackend()
+        recognizer.set_present(False)
+        service = self.start_playing(recognizer, detector, backend)
+        try:
+            detector.set_person(False)
+            time.sleep(0.035)
+            # A real person remains positive on the next inference batch.
+            detector.set_person(True)
+            time.sleep(0.012)
+            detector.set_person(True)
+
+            time.sleep(0.16)
+            self.assertEqual(backend.paused, [])
+            self.assertEqual(service.status().state, "playing")
+        finally:
+            service.stop()
+
+    def test_transient_playback_mismatch_keeps_ownership_until_absence_pause(self) -> None:
+        recognizer = MutableRecognizer()
+        detector = MutableDetector()
+        backend = FakeMusicBackend()
+        recognizer.set_present(False)
+        service = self.start_playing(recognizer, detector, backend)
+        try:
+            # Apple Music briefly reports a transitional state while its queue
+            # settles. One such read must not make the service forget the song.
+            backend.transient_reads.append(MusicPlayback(player_state="stopped"))
+            time.sleep(0.07)
+            self.assertEqual(service.status().state, "playing")
+
+            detector.set_person(False)
             self.assertTrue(wait_until(lambda: backend.paused == ["track-1"]), service.status())
             self.assertEqual(service.status().state, "paused")
         finally:
