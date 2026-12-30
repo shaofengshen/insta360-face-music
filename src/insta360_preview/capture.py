@@ -13,14 +13,16 @@ from PySide6.QtGui import QImage
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_DEVICE_NAME = "Insta360 X5"
+# Prefer the built-in camera while the Insta360 X5 is disconnected. The
+# substring still matches the localized AVFoundation device description.
+DEFAULT_DEVICE_NAME = "MacBook Pro"
 
 
 @dataclass(frozen=True, slots=True)
 class PreviewConfig:
     source: str = DEFAULT_DEVICE_NAME
-    width: int = 2880
-    height: int = 1440
+    width: int = 1280
+    height: int = 720
     fps: float = 30.0
 
     @property

@@ -1,4 +1,4 @@
-"""PySide6 window, live video painting, and YOLO bounding-box overlay."""
+"""PySide6 window, live video painting, and detection overlays."""
 
 from __future__ import annotations
 
@@ -21,12 +21,13 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QMainWindow, QSizePolicy, QVB
 from .capture import CaptureService, PreviewConfig, PreviewStatus
 from .detection import Detection, DetectionService, DetectionStatus
 from .music import MusicService, MusicStatus
+from .recognition import FaceObservation, RecognitionBatch, RecognitionService, RecognitionStatus
 
 BOX_STALE_AFTER_SECONDS = 1.5
 
 
 class VideoSurface(QWidget):
-    """Paint the newest frame, then overlay the latest YOLO detections."""
+    """Paint the newest frame, then overlay detection and face-recognition boxes."""
 
     double_clicked = Signal()
 
@@ -34,6 +35,7 @@ class VideoSurface(QWidget):
         super().__init__(parent)
         self._image: QImage | None = None
         self._detections: tuple[Detection, ...] = ()
+        self._recognitions: tuple[FaceObservation, ...] = ()
         self._status = PreviewStatus(state="connecting", title="正在准备预览")
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -46,6 +48,13 @@ class VideoSurface(QWidget):
         if detections == self._detections:
             return
         self._detections = detections
+        if self._image is not None:
+            self.update()
+
+    def set_recognitions(self, recognitions: tuple[FaceObservation, ...]) -> None:
+        if recognitions == self._recognitions:
+            return
+        self._recognitions = recognitions
         if self._image is not None:
             self.update()
 
@@ -74,6 +83,8 @@ class VideoSurface(QWidget):
             painter.drawImage(target, self._image)
             if self._detections:
                 self._paint_detections(painter, target)
+            if self._recognitions:
+                self._paint_recognitions(painter, target)
             return
 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -146,6 +157,59 @@ class VideoSurface(QWidget):
 
         painter.restore()
 
+    def _paint_recognitions(self, painter: QPainter, target: QRectF) -> None:
+        painter.save()
+        painter.setClipRect(target)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        font = QFont()
+        font.setPixelSize(max(13, min(18, int(target.width() / 80))))
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        metrics = QFontMetrics(font)
+        border_width = max(2.2, min(4.0, target.width() / 500.0))
+
+        for face in self._recognitions:
+            x1, y1, x2, y2 = face.box
+            box = QRectF(
+                target.left() + x1 * target.width(),
+                target.top() + y1 * target.height(),
+                (x2 - x1) * target.width(),
+                (y2 - y1) * target.height(),
+            )
+            if box.width() < 2 or box.height() < 2:
+                continue
+
+            color = QColor("#35e08a") if face.matched else QColor("#55b8ff")
+            pen = QPen(color, border_width)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(box, 5.0, 5.0)
+
+            if face.similarity is None:
+                label = "人脸过小"
+            elif face.matched:
+                label = f"目标人物  {face.similarity:.2f}"
+            else:
+                label = f"未匹配  {face.similarity:.2f}"
+            label_width = metrics.horizontalAdvance(label) + 16.0
+            label_height = metrics.height() + 6.0
+            label_x = max(target.left(), min(box.left(), target.right() - label_width))
+            label_y = box.bottom() + 2.0
+            if label_y + label_height > target.bottom():
+                label_y = box.top() - label_height - 2.0
+            label_y = max(target.top(), min(label_y, target.bottom() - label_height))
+            label_rect = QRectF(label_x, label_y, label_width, label_height)
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawRoundedRect(label_rect, 4.0, 4.0)
+            painter.setPen(QColor("#071018"))
+            painter.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, label)
+
+        painter.restore()
+
     def mouseDoubleClickEvent(self, _event: object) -> None:
         self.double_clicked.emit()
 
@@ -156,19 +220,30 @@ class PreviewWindow(QMainWindow):
         service: CaptureService,
         config: PreviewConfig,
         detector: DetectionService | None = None,
+        recognizer: RecognitionService | None = None,
         music: MusicService | None = None,
     ) -> None:
         super().__init__()
         self._service = service
         self._config = config
         self._detector = detector
+        self._recognizer = recognizer
         self._music = music
         self._last_sequence = -1
         self._last_state = ""
-        self._last_statuses: tuple[PreviewStatus, DetectionStatus | None, MusicStatus | None] | None = None
+        self._last_statuses: tuple[
+            PreviewStatus,
+            DetectionStatus | None,
+            RecognitionStatus | None,
+            MusicStatus | None,
+        ] | None = None
         self._last_batch_key: tuple[int, float] | None = None
+        self._last_recognition_key: tuple[int, float] | None = None
 
-        suffix = "YOLO26x 实时检测" if detector is not None else "实时预览"
+        if recognizer is not None:
+            suffix = "目标人脸识别"
+        else:
+            suffix = "YOLO26x 实时检测" if detector is not None else "实时预览"
         self.setWindowTitle(f"{config.source} · {suffix}")
         self.setMinimumSize(640, 400)
         self.setStyleSheet("QMainWindow { background-color: #07090c; }")
@@ -233,10 +308,11 @@ class PreviewWindow(QMainWindow):
     def _refresh(self) -> None:
         capture_status = self._service.status()
         detection_status = self._detector.status() if self._detector is not None else None
+        recognition_status = self._recognizer.status() if self._recognizer is not None else None
         music_status = self._music.status() if self._music is not None else None
-        statuses = (capture_status, detection_status, music_status)
+        statuses = (capture_status, detection_status, recognition_status, music_status)
         if statuses != self._last_statuses:
-            self._update_status(capture_status, detection_status, music_status)
+            self._update_status(capture_status, detection_status, recognition_status, music_status)
             self._last_statuses = statuses
 
         packet = self._service.latest_frame()
@@ -247,9 +323,12 @@ class PreviewWindow(QMainWindow):
             # Never leave a frozen image or boxes on screen while reconnecting.
             self._surface.set_frame(None)
             self._surface.set_detections(())
+            self._surface.set_recognitions(())
             self._last_batch_key = None
+            self._last_recognition_key = None
 
         self._refresh_detections(capture_status, detection_status)
+        self._refresh_recognitions(capture_status, recognition_status)
         self._last_state = capture_status.state
 
     def _refresh_detections(self, capture_status: PreviewStatus, detection_status: DetectionStatus | None) -> None:
@@ -275,10 +354,38 @@ class PreviewWindow(QMainWindow):
             self._last_batch_key = batch_key
             self._surface.set_detections(batch.detections)
 
+    def _refresh_recognitions(
+        self,
+        capture_status: PreviewStatus,
+        recognition_status: RecognitionStatus | None,
+    ) -> None:
+        if (
+            self._recognizer is None
+            or recognition_status is None
+            or capture_status.state != "running"
+            or recognition_status.state != "running"
+        ):
+            self._surface.set_recognitions(())
+            self._last_recognition_key = None
+            return
+
+        batch: RecognitionBatch | None = self._recognizer.latest_batch()
+        if batch is None:
+            return
+        if time.monotonic() - batch.completed_at > BOX_STALE_AFTER_SECONDS:
+            self._surface.set_recognitions(())
+            return
+
+        batch_key = (batch.frame_sequence, batch.completed_at)
+        if batch_key != self._last_recognition_key:
+            self._last_recognition_key = batch_key
+            self._surface.set_recognitions(batch.faces)
+
     def _update_status(
         self,
         capture_status: PreviewStatus,
         detection_status: DetectionStatus | None,
+        recognition_status: RecognitionStatus | None,
         music_status: MusicStatus | None,
     ) -> None:
         self._surface.set_status(capture_status)
@@ -297,6 +404,45 @@ class PreviewWindow(QMainWindow):
 
         preview_fps = f"{capture_status.measured_fps:.1f} fps" if capture_status.measured_fps > 0 else "测量中"
         size = f"{capture_status.width}×{capture_status.height}"
+        if recognition_status is not None:
+            if recognition_status.state == "running":
+                self._dot.setStyleSheet("color: #37d783;" if recognition_status.target_present else "color: #59a9ff;")
+                title = f"{'目标已识别' if recognition_status.target_present else '正在识别人脸'} · {size}"
+                if music_status is not None and music_status.state == "error":
+                    title += " · Apple Music 不可用"
+                elif music_status is not None and music_status.state == "playing":
+                    title += f" · 正在播放《{music_status.track}》"
+                self._title.setText(title)
+                inference = (
+                    f"{recognition_status.inference_ms:.0f} ms"
+                    if recognition_status.measured_fps > 0
+                    else f"预热 {recognition_status.inference_ms:.0f} ms"
+                )
+                similarity = (
+                    f"{recognition_status.best_similarity:.2f}"
+                    if recognition_status.best_similarity is not None
+                    else "--"
+                )
+                metrics = (
+                    f"预览 {preview_fps}  ·  人脸 {recognition_status.provider} {inference}  ·  "
+                    f"{recognition_status.face_count} 张脸  ·  最高相似度 {similarity}"
+                )
+                if detection_status is not None and detection_status.state == "running":
+                    metrics += f"  ·  YOLO {detection_status.object_count} 个目标"
+                self._metrics.setStyleSheet("")
+                self._metrics.setText(metrics)
+            elif recognition_status.state == "error":
+                self._dot.setStyleSheet("color: #f2ad4b;")
+                self._title.setText(f"实时预览 · {size}")
+                self._metrics.setStyleSheet("color: #f2ad4b;")
+                self._metrics.setText(f"预览 {preview_fps}  ·  人脸识别不可用：{recognition_status.detail[:62]}")
+            else:
+                self._dot.setStyleSheet("color: #59a9ff;")
+                self._title.setText(f"实时预览 · {size}")
+                self._metrics.setStyleSheet("")
+                self._metrics.setText(f"预览 {preview_fps}  ·  人脸识别：{recognition_status.title}")
+            return
+
         if detection_status is None:
             self._dot.setStyleSheet("color: #37d783;")
             self._title.setText(capture_status.title)
@@ -360,6 +506,8 @@ class PreviewWindow(QMainWindow):
         self._timer.stop()
         if self._music is not None:
             self._music.stop()
+        if self._recognizer is not None:
+            self._recognizer.stop()
         if self._detector is not None:
             self._detector.stop()
         self._service.stop()

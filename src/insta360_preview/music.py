@@ -1,4 +1,4 @@
-"""Play an Apple Music track while at least one person is detected."""
+"""Play an Apple Music track only while the enrolled person is recognized."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from .detection import DetectionService
+    from .recognition import RecognitionService
 
 logger = logging.getLogger(__name__)
 
@@ -77,12 +77,10 @@ end run
 @dataclass(frozen=True, slots=True)
 class MusicConfig:
     track: str = DEFAULT_TRACK_NAME
-    # Require two strong consecutive YOLO batches before starting playback.
-    start_confidence: float = 0.35
-    keep_confidence: float = 0.25
-    confirm_hits: int = 2
-    # Bridges brief missed detections without letting music continue after exit.
-    absence_grace: float = 0.6
+    # Require consecutive target matches before starting playback.
+    confirm_hits: int = 3
+    # Bridge brief detection gaps; pause after the target has been absent this long.
+    absence_grace: float = 1.5
     command_timeout: float = 10.0
     playback_check_interval: float = 0.5
 
@@ -185,27 +183,27 @@ class AppleMusicClient:
 
 
 class MusicService:
-    """Play the configured Apple Music track once per person's visit.
+    """Play the configured Apple Music track once per target visit.
 
-    Two confident batches start a visit, and a short absence grace prevents a
-    single missed frame from pausing playback. AppleScript can take a moment to
-    return, so this runs on a worker thread and never blocks camera capture or
-    rendering.
+    Consecutive face matches start a visit, and an absence grace prevents one
+    missed recognition sample from pausing playback. Only target matches from
+    RecognitionService reach this class; generic person detection never starts
+    music. AppleScript runs on a worker thread without blocking the preview.
     """
 
     def __init__(
         self,
-        detector: DetectionService,
+        recognizer: RecognitionService,
         config: MusicConfig,
         backend: MusicBackend | None = None,
     ) -> None:
-        self._detector = detector
+        self._recognizer = recognizer
         self.config = config
         self._backend = backend or AppleMusicClient(timeout=config.command_timeout)
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._status = MusicStatus(state="idle", track=config.track, detail="等待人员进入镜头")
+        self._status = MusicStatus(state="idle", track=config.track, detail="等待目标人物进入镜头")
 
     def start(self) -> None:
         if self._thread is not None:
@@ -230,48 +228,40 @@ class MusicService:
     def _run(self) -> None:
         last_batch_key: tuple[int, float] | None = None
         present = False
-        strong_hits = 0
+        matched_hits = 0
         last_seen = 0.0
         triggered = False
         owned_track: MusicTrack | None = None
         retry_after = 0.0
         retry_delay = 0.5
         next_poll = 0.0
-        current_status = MusicStatus(state="idle", track=self.config.track, detail="等待人员进入镜头")
+        current_status = MusicStatus(state="idle", track=self.config.track, detail="等待目标人物进入镜头")
         self._set_status(current_status)
 
         try:
             while not self._stop_event.is_set():
                 now = time.monotonic()
-                batch = self._detector.latest_batch()
+                batch = self._recognizer.latest_batch()
 
                 if batch is not None:
                     batch_key = (batch.frame_sequence, batch.completed_at)
                     if batch_key != last_batch_key:
                         last_batch_key = batch_key
-                        person_confidence = max(
-                            (
-                                d.confidence
-                                for d in batch.detections
-                                if d.class_id == 0 or d.label.casefold() == "person"
-                            ),
-                            default=0.0,
-                        )
                         if present:
-                            if person_confidence >= self.config.keep_confidence:
+                            if batch.target_present:
                                 last_seen = now
-                        elif person_confidence >= self.config.start_confidence:
-                            strong_hits += 1
-                            if strong_hits >= self.config.confirm_hits:
+                        elif batch.target_present:
+                            matched_hits += 1
+                            if matched_hits >= self.config.confirm_hits:
                                 present = True
-                                strong_hits = 0
+                                matched_hits = 0
                                 last_seen = now
                         else:
-                            strong_hits = 0
+                            matched_hits = 0
 
                 if present and now - last_seen >= self.config.absence_grace:
                     present = False
-                    strong_hits = 0
+                    matched_hits = 0
                     triggered = False
                     retry_delay = 0.5
                     retry_after = 0.0
@@ -298,7 +288,7 @@ class MusicService:
                         current_status = MusicStatus(
                             state="idle",
                             track=self.config.track,
-                            detail="等待人员进入镜头",
+                            detail="等待目标人物进入镜头",
                         )
                         self._set_status(current_status)
                     self._stop_event.wait(0.01)
@@ -344,9 +334,9 @@ class MusicService:
                                 state="finished",
                                 track=self.config.track,
                                 detail=(
-                                    "乐曲已播放完毕，等待人员离开"
+                                    "乐曲已播放完毕，等待目标人物离开"
                                     if finished_naturally
-                                    else "播放已暂停或 Apple Music 已切换曲目，等待人员离开"
+                                    else "播放已暂停或 Apple Music 已切换曲目，等待目标人物离开"
                                 ),
                             )
                             self._set_status(current_status)
