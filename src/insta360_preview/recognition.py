@@ -17,10 +17,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_TARGET_NAME = "shaofeng"
+DEFAULT_REFERENCE_PATH = Path(__file__).resolve().parents[2] / "references" / f"{DEFAULT_TARGET_NAME}.jpg"
+
 
 @dataclass(frozen=True, slots=True)
 class RecognitionConfig:
-    reference_path: Path
+    target_name: str = DEFAULT_TARGET_NAME
+    reference_path: Path = DEFAULT_REFERENCE_PATH
     model_name: str = "buffalo_l"
     similarity_threshold: float = 0.45
     detector_threshold: float = 0.5
@@ -129,6 +133,7 @@ class RecognitionService:
             import cv2
             from insightface.app import FaceAnalysis
 
+            target_name = self.config.target_name.strip() or DEFAULT_TARGET_NAME
             reference_path = self.config.reference_path.expanduser().resolve()
             reference = self._read_image(reference_path, cv2)
 
@@ -154,7 +159,7 @@ class RecognitionService:
                 RecognitionStatus(
                     state="loading",
                     title="正在准备检测与识别模型",
-                    detail="正在读取目标人物的参考照片",
+                    detail=f"正在读取 {target_name} 的参考照片",
                 )
             )
             size = (self.config.detector_size, self.config.detector_size)
@@ -183,7 +188,7 @@ class RecognitionService:
                     state="running",
                     title="正在等待画面",
                     provider=provider,
-                    detail="目标参考照片已登记",
+                    detail=f"已登记 {target_name} 的参考照片",
                 )
             )
 
@@ -231,7 +236,7 @@ class RecognitionService:
                 )
                 status = RecognitionStatus(
                     state="running",
-                    title="已识别目标人物" if target_present else "未识别到目标人物",
+                    title=f"已识别 {target_name}" if target_present else f"未识别到 {target_name}",
                     provider=provider,
                     inference_ms=mean_ms,
                     measured_fps=measured_fps,

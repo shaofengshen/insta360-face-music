@@ -36,6 +36,7 @@ class VideoSurface(QWidget):
         self._image: QImage | None = None
         self._detections: tuple[Detection, ...] = ()
         self._recognitions: tuple[FaceObservation, ...] = ()
+        self._target_name = "目标人物"
         self._status = PreviewStatus(state="connecting", title="正在准备预览")
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -55,6 +56,11 @@ class VideoSurface(QWidget):
         if recognitions == self._recognitions:
             return
         self._recognitions = recognitions
+        if self._image is not None:
+            self.update()
+
+    def set_target_name(self, target_name: str) -> None:
+        self._target_name = target_name.strip() or "目标人物"
         if self._image is not None:
             self.update()
 
@@ -190,7 +196,7 @@ class VideoSurface(QWidget):
             if face.similarity is None:
                 label = "人脸过小"
             elif face.matched:
-                label = f"目标人物  {face.similarity:.2f}"
+                label = f"{self._target_name}  {face.similarity:.2f}"
             else:
                 label = f"未匹配  {face.similarity:.2f}"
             label_width = metrics.horizontalAdvance(label) + 16.0
@@ -241,9 +247,12 @@ class PreviewWindow(QMainWindow):
         self._last_recognition_key: tuple[int, float] | None = None
 
         if recognizer is not None:
-            suffix = "目标人脸识别"
+            target_name = recognizer.config.target_name.strip() or "目标人物"
+            suffix = f"{target_name} · 人脸识别"
         else:
+            target_name = "目标人物"
             suffix = "YOLO26x 实时检测" if detector is not None else "实时预览"
+        self._target_name = target_name
         self.setWindowTitle(f"{config.source} · {suffix}")
         self.setMinimumSize(640, 400)
         self.setStyleSheet("QMainWindow { background-color: #07090c; }")
@@ -254,6 +263,8 @@ class PreviewWindow(QMainWindow):
         root_layout.setSpacing(0)
 
         self._surface = VideoSurface(root)
+        if recognizer is not None:
+            self._surface.set_target_name(target_name)
         self._surface.double_clicked.connect(self._toggle_fullscreen)
         root_layout.addWidget(self._surface, 1)
 
@@ -407,7 +418,11 @@ class PreviewWindow(QMainWindow):
         if recognition_status is not None:
             if recognition_status.state == "running":
                 self._dot.setStyleSheet("color: #37d783;" if recognition_status.target_present else "color: #59a9ff;")
-                title = f"{'目标已识别' if recognition_status.target_present else '正在识别人脸'} · {size}"
+                title = (
+                    f"{self._target_name} 已识别 · {size}"
+                    if recognition_status.target_present
+                    else f"正在识别 {self._target_name} · {size}"
+                )
                 if music_status is not None and music_status.state == "error":
                     title += " · Apple Music 不可用"
                 elif music_status is not None and music_status.state == "playing":

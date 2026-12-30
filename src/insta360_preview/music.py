@@ -1,4 +1,4 @@
-"""Play an Apple Music track only while the enrolled person is recognized."""
+"""Play a random track from an Apple Music playlist while one person is recognized."""
 
 from __future__ import annotations
 
@@ -15,32 +15,43 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 OSASCRIPT_BINARY = "/usr/bin/osascript"
-DEFAULT_TRACK_NAME = "最最美好的夏天"
+DEFAULT_PLAYLIST_NAME = "谢霆锋 - Viva"
 
-# Search the user's library and playlists, then ask Music to stop after this
-# one track so the next item in the playlist is not played automatically.
-_PLAY_TRACK_SCRIPT = r'''
+# Pick one enabled track from the named playlist and ask Music to stop after
+# that track so the following playlist item is not played automatically.
+_PLAY_RANDOM_TRACK_SCRIPT = r'''
 on run argv
-    set wantedName to item 1 of argv
+    set wantedPlaylist to item 1 of argv
     tell application "Music"
+        set targetPlaylist to missing value
         repeat with aPlaylist in user playlists
-            try
-                set matches to (search aPlaylist for wantedName only names)
-            on error
-                set matches to {}
-            end try
-            repeat with aTrack in matches
-                if (name of aTrack as text) is wantedName then
-                    play aTrack once true
-                    set trackID to (persistent ID of aTrack as text)
-                    set trackName to (name of aTrack as text)
-                    set trackArtist to (artist of aTrack as text)
-                    return trackID & linefeed & trackName & linefeed & trackArtist
-                end if
-            end repeat
+            if (name of aPlaylist as text) is wantedPlaylist then
+                set targetPlaylist to contents of aPlaylist
+                exit repeat
+            end if
         end repeat
+        if targetPlaylist is missing value then
+            error "找不到 Apple Music 歌单：" & wantedPlaylist number -2700
+        end if
+
+        set candidates to {}
+        repeat with aTrack in tracks of targetPlaylist
+            try
+                if enabled of aTrack is true then set end of candidates to contents of aTrack
+            end try
+        end repeat
+        set candidateCount to count of candidates
+        if candidateCount is 0 then
+            error "Apple Music 歌单没有可播放的曲目：" & wantedPlaylist number -2700
+        end if
+
+        set chosenTrack to item (random number from 1 to candidateCount) of candidates
+        play chosenTrack once true
+        set trackID to (persistent ID of chosenTrack as text)
+        set trackName to (name of chosenTrack as text)
+        set trackArtist to (artist of chosenTrack as text)
+        return trackID & linefeed & trackName & linefeed & trackArtist
     end tell
-    error "找不到 Apple Music 曲目：" & wantedName number -2700
 end run
 '''
 
@@ -76,7 +87,7 @@ end run
 
 @dataclass(frozen=True, slots=True)
 class MusicConfig:
-    track: str = DEFAULT_TRACK_NAME
+    playlist: str = DEFAULT_PLAYLIST_NAME
     # Require consecutive target matches before starting playback.
     confirm_hits: int = 3
     # Bridge brief detection gaps; pause after the target has been absent this long.
@@ -111,7 +122,7 @@ class MusicControlError(RuntimeError):
 
 
 class MusicBackend(Protocol):
-    def play_track(self, track_name: str) -> MusicTrack: ...
+    def play_random_track(self, playlist_name: str) -> MusicTrack: ...
 
     def playback_state(self) -> MusicPlayback: ...
 
@@ -124,8 +135,8 @@ class AppleMusicClient:
     def __init__(self, timeout: float = 10.0) -> None:
         self.timeout = timeout
 
-    def play_track(self, track_name: str) -> MusicTrack:
-        output = self._run_script(_PLAY_TRACK_SCRIPT, track_name)
+    def play_random_track(self, playlist_name: str) -> MusicTrack:
+        output = self._run_script(_PLAY_RANDOM_TRACK_SCRIPT, playlist_name)
         fields = output.splitlines()
         if len(fields) < 2 or not fields[0].strip() or not fields[1].strip():
             raise MusicControlError("Apple Music 返回了无法识别的播放结果")
@@ -183,7 +194,7 @@ class AppleMusicClient:
 
 
 class MusicService:
-    """Play the configured Apple Music track once per target visit.
+    """Play one random Apple Music playlist track once per target visit.
 
     Consecutive face matches start a visit, and an absence grace prevents one
     missed recognition sample from pausing playback. Only target matches from
@@ -203,7 +214,7 @@ class MusicService:
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._status = MusicStatus(state="idle", track=config.track, detail="等待目标人物进入镜头")
+        self._status = MusicStatus(state="idle", detail="等待目标人物进入镜头")
 
     def start(self) -> None:
         if self._thread is not None:
@@ -235,7 +246,7 @@ class MusicService:
         retry_after = 0.0
         retry_delay = 0.5
         next_poll = 0.0
-        current_status = MusicStatus(state="idle", track=self.config.track, detail="等待目标人物进入镜头")
+        current_status = MusicStatus(state="idle", detail="等待目标人物进入镜头")
         self._set_status(current_status)
 
         try:
@@ -276,7 +287,7 @@ class MusicService:
                             retry_delay = min(2.0, retry_delay * 1.5)
                             current_status = MusicStatus(
                                 state="error",
-                                track=self.config.track,
+                                track=owned_track.name,
                                 detail=f"无法暂停 Apple Music：{exc}"[:180],
                             )
                             self._set_status(current_status)
@@ -287,7 +298,6 @@ class MusicService:
                     if owned_track is None and current_status.state != "idle":
                         current_status = MusicStatus(
                             state="idle",
-                            track=self.config.track,
                             detail="等待目标人物进入镜头",
                         )
                         self._set_status(current_status)
@@ -297,15 +307,14 @@ class MusicService:
                 if not triggered:
                     if now >= retry_after:
                         try:
-                            track = self._backend.play_track(self.config.track)
+                            track = self._backend.play_random_track(self.config.playlist)
                         except Exception as exc:  # noqa: BLE001 - keep the preview alive and surface playback errors.
                             logger.debug("Unable to play Apple Music track", exc_info=True)
                             retry_after = now + retry_delay
                             retry_delay = min(2.0, retry_delay * 1.5)
                             current_status = MusicStatus(
                                 state="error",
-                                track=self.config.track,
-                                detail=f"无法播放 Apple Music：{exc}"[:180],
+                                detail=f"无法从歌单“{self.config.playlist}”随机播放：{exc}"[:180],
                             )
                             self._set_status(current_status)
                         else:
@@ -329,10 +338,11 @@ class MusicService:
                         )
                         if not still_ours:
                             finished_naturally = playback.player_state == "stopped"
+                            finished_name = owned_track.name
                             owned_track = None
                             current_status = MusicStatus(
                                 state="finished",
-                                track=self.config.track,
+                                track=finished_name,
                                 detail=(
                                     "乐曲已播放完毕，等待目标人物离开"
                                     if finished_naturally

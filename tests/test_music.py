@@ -4,7 +4,14 @@ import threading
 import time
 import unittest
 
-from insta360_preview.music import MusicBackend, MusicConfig, MusicPlayback, MusicService, MusicTrack
+from insta360_preview.music import (
+    DEFAULT_PLAYLIST_NAME,
+    MusicBackend,
+    MusicConfig,
+    MusicPlayback,
+    MusicService,
+    MusicTrack,
+)
 from insta360_preview.recognition import RecognitionBatch
 
 
@@ -32,8 +39,10 @@ class MutableRecognizer:
 
 
 class FakeMusicBackend:
-    def __init__(self) -> None:
+    def __init__(self, tracks: tuple[str, ...] = ("第一首", "第二首")) -> None:
         self._lock = threading.Lock()
+        self._tracks = tracks
+        self.playlists: list[str] = []
         self.played: list[str] = []
         self.paused: list[str] = []
         self._state = "stopped"
@@ -41,8 +50,12 @@ class FakeMusicBackend:
         self.played_event = threading.Event()
         self.paused_event = threading.Event()
 
-    def play_track(self, track_name: str) -> MusicTrack:
+    def play_random_track(self, playlist_name: str) -> MusicTrack:
         with self._lock:
+            self.playlists.append(playlist_name)
+            # Cycle deterministically so tests can verify that a new visit asks
+            # the backend to choose again instead of reusing its earlier track.
+            track_name = self._tracks[(len(self.played)) % len(self._tracks)]
             self.played.append(track_name)
             self._track_id = f"track-{len(self.played)}"
             self._state = "playing"
@@ -107,7 +120,7 @@ class MusicServiceTests(unittest.TestCase):
         finally:
             service.stop()
 
-    def test_confirmed_target_plays_once_and_absence_pauses_then_rearms(self) -> None:
+    def test_confirmed_target_plays_random_track_once_and_rearms_on_next_visit(self) -> None:
         recognizer = MutableRecognizer()
         recognizer.set_present(False)
         backend = FakeMusicBackend()
@@ -136,7 +149,8 @@ class MusicServiceTests(unittest.TestCase):
             time.sleep(0.04)
             recognizer.set_present(True)
             self.assertTrue(wait_until(lambda: len(backend.played) == 2))
-            self.assertEqual(backend.played, ["最最美好的夏天", "最最美好的夏天"])
+            self.assertEqual(backend.played, ["第一首", "第二首"])
+            self.assertEqual(backend.playlists, [DEFAULT_PLAYLIST_NAME, DEFAULT_PLAYLIST_NAME])
         finally:
             service.stop()
 

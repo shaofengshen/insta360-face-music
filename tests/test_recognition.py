@@ -6,7 +6,13 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from insta360_preview.recognition import RecognitionConfig, RecognitionService, cosine_similarity
+from insta360_preview.recognition import (
+    DEFAULT_REFERENCE_PATH,
+    DEFAULT_TARGET_NAME,
+    RecognitionConfig,
+    RecognitionService,
+    cosine_similarity,
+)
 
 
 class CosineSimilarityTests(unittest.TestCase):
@@ -64,6 +70,15 @@ class RecognitionObservationsTests(unittest.TestCase):
         self.assertFalse(observations[0].matched)
         self.assertIsNone(observations[1].similarity)
         self.assertFalse(observations[1].matched)
+
+
+class DefaultEnrollmentTests(unittest.TestCase):
+    def test_default_reference_and_target_name(self) -> None:
+        config = RecognitionConfig()
+        self.assertEqual(config.target_name, "shaofeng")
+        self.assertEqual(DEFAULT_TARGET_NAME, "shaofeng")
+        self.assertEqual(config.reference_path, DEFAULT_REFERENCE_PATH)
+        self.assertEqual(config.reference_path.name, "shaofeng.jpg")
 
 
 if __name__ == "__main__":

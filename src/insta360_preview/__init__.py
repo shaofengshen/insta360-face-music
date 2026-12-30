@@ -13,8 +13,13 @@ from PySide6.QtWidgets import QApplication
 
 from .capture import DEFAULT_DEVICE_NAME, CaptureService, PreviewConfig, list_input_devices
 from .detection import DEFAULT_MODEL_PATH, DetectionConfig, DetectionService
-from .music import DEFAULT_TRACK_NAME, MusicConfig, MusicService
-from .recognition import RecognitionConfig, RecognitionService
+from .music import DEFAULT_PLAYLIST_NAME, MusicConfig, MusicService
+from .recognition import (
+    DEFAULT_REFERENCE_PATH,
+    DEFAULT_TARGET_NAME,
+    RecognitionConfig,
+    RecognitionService,
+)
 
 
 def _positive_int(value: str) -> int:
@@ -75,8 +80,15 @@ def _build_parser() -> argparse.ArgumentParser:
     music.add_argument(
         "--reference",
         type=Path,
+        default=DEFAULT_REFERENCE_PATH,
         metavar="PATH",
-        help="目标人物的清晰单人照片；只有与照片中的目标匹配才触发音乐",
+        help=f"目标人物的清晰单人照片（默认：{DEFAULT_REFERENCE_PATH}）",
+    )
+    music.add_argument(
+        "--target-name",
+        default=DEFAULT_TARGET_NAME,
+        metavar="NAME",
+        help=f"识别成功后在画面和状态栏显示的名字（默认：{DEFAULT_TARGET_NAME}）",
     )
     music.add_argument(
         "--face-provider",
@@ -120,10 +132,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="关闭人脸识别；仅用于调试图预览或 YOLO 检测",
     )
     music.add_argument(
-        "--track",
-        default=DEFAULT_TRACK_NAME,
-        metavar="曲名",
-        help=f"识别到目标人物时播放的 Apple Music 曲库或歌单中的乐曲（默认：{DEFAULT_TRACK_NAME}）",
+        "--playlist",
+        default=DEFAULT_PLAYLIST_NAME,
+        metavar="歌单名",
+        help=f"识别到目标人物时从此歌单随机播放一首（默认：{DEFAULT_PLAYLIST_NAME}）",
     )
     music.add_argument(
         "--no-music",
@@ -164,7 +176,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.reference is None:
             parser.error("请使用 --reference 指定目标人物的清晰单人照片")
         if not args.reference.expanduser().is_file():
-            parser.error(f"目标参考照片不存在：{args.reference}")
+            parser.error(f"目标参考照片不存在：{args.reference}；请使用 --reference 指定照片")
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("Face Music")
@@ -189,6 +201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         detector = DetectionService(service, detection_config)
     if not args.no_recognition:
         recognition_config = RecognitionConfig(
+            target_name=args.target_name,
             reference_path=args.reference,
             similarity_threshold=args.similarity,
             min_face_pixels=args.min_face_size,
@@ -200,7 +213,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             music = MusicService(
                 recognizer,
                 MusicConfig(
-                    track=args.track,
+                    playlist=args.playlist,
                     confirm_hits=args.confirm_hits,
                     absence_grace=args.absence_grace,
                 ),
